@@ -81,7 +81,7 @@ flowchart LR
 | LLM | Anthropic Claude Sonnet / Haiku |
 | 저장소 | SQLAlchemy Async, PostgreSQL, SQLite |
 | 품질 관리 | pytest, Ruff, mypy |
-| 배포 | Docker, Amazon ECR, EC2, GitHub Actions |
+| 배포 | Docker, NCP Container Registry, NCP VM(pull 배포 에이전트), GitHub Actions — [deploy/README.md](deploy/README.md) |
 
 ## 로컬에서 실행하기
 
