@@ -130,6 +130,25 @@ sync_ladder_model() {
 
 build_runtime_env
 
+CLAUDE_ARGS=()
+EXPECTED_LLM_CONFIGURED=true
+case "$(env_value MORMI_PILOT_WITHOUT_CLAUDE)" in
+  ""|false) ;;
+  true)
+    CLAUDE_ARGS=(-e MORMI_ANTHROPIC_API_KEY=)
+    EXPECTED_LLM_CONFIGURED=false
+    ;;
+  *)
+    echo "MORMI_PILOT_WITHOUT_CLAUDE must be true or false" >&2
+    exit 1
+    ;;
+esac
+
+health_matches_claude_configuration() {
+  printf '%s\n' "$1" \
+    | grep -Eq "\"llm_configured\"[[:space:]]*:[[:space:]]*${EXPECTED_LLM_CONFIGURED}([,}])"
+}
+
 case "${DEPLOY_ACTION:-deploy}" in
   deploy|disable-v2) ;;
   *)
@@ -154,6 +173,7 @@ if [ "${DEPLOY_ACTION:-deploy}" = disable-v2 ]; then
   docker rm -f mormi-ai-canary-zero 2>/dev/null || true
   docker run -d \
     --name mormi-ai-canary-zero \
+    "${CLAUDE_ARGS[@]}" \
     --network mormi-services \
     --env-file "${RUNTIME_ENV_FILE}" \
     -e MORMI_ENVIRONMENT=production \
@@ -209,6 +229,7 @@ if [ "${DEPLOY_ACTION:-deploy}" = disable-v2 ]; then
   docker rm -f mormi-ai
   docker run -d \
     --name mormi-ai \
+    "${CLAUDE_ARGS[@]}" \
     --restart unless-stopped \
     --network mormi-services \
     --env-file "${RUNTIME_ENV_FILE}" \
@@ -262,6 +283,9 @@ for key in MORMI_OBSERVATION_INGEST_URL MORMI_OBSERVATION_INGEST_KEY; do
 done
 
 DIALOGUE_V2_CANARY_PERCENT_OVERRIDE="${DEPLOY_PARAM_CANARY:-}"
+if [ "${EXPECTED_LLM_CONFIGURED}" = false ]; then
+  DIALOGUE_V2_CANARY_PERCENT_OVERRIDE=0
+fi
 
 CANARY_ARGS=()
 if [ -n "${DIALOGUE_V2_CANARY_PERCENT_OVERRIDE:-}" ]; then
@@ -346,98 +370,103 @@ docker run --rm \
   "${IMAGE_URI}" \
   python scripts/migrate_database.py
 
-# Stable copy is a deployment artifact, not a live child-request side
-# effect.  Prewarm every reviewed V2 slot after the additive migration;
-# any missing/invalid ready row blocks the candidate before traffic moves.
-# Provider latency and a single rejected draft are transient here: retry
-# the still-missing immutable rows, while keeping the final gate strict.
-# The cache backoff is at most eight seconds across these three attempts.
-PREWARM_READY=false
-for PREWARM_ATTEMPT in 1 2 3; do
-  if docker run --rm \
-    --network mormi-services \
-    --env-file "${RUNTIME_ENV_FILE}" \
-    -e MORMI_ENVIRONMENT=production \
-    -e MORMI_STABLE_COPY_MODEL=claude-sonnet-4-6 \
-    -e MORMI_STABLE_COPY_EFFORT=low \
-    -e MORMI_STABLE_COPY_TIMEOUT_SECONDS=20 \
-    -e MORMI_STABLE_COPY_VALIDATOR_VERSION=stable-copy-validator-v2 \
-    -e MORMI_LADDER_ANALYSIS_WORKER_ENABLED=false \
-    "${IMAGE_URI}" \
-    python scripts/prewarm_dialogue_v2_copy.py; then
-    PREWARM_READY=true
-    break
+if [ "${EXPECTED_LLM_CONFIGURED}" = true ]; then
+  # Stable copy is a deployment artifact, not a live child-request side
+  # effect.  Prewarm every reviewed V2 slot after the additive migration;
+  # any missing/invalid ready row blocks the candidate before traffic moves.
+  # Provider latency and a single rejected draft are transient here: retry
+  # the still-missing immutable rows, while keeping the final gate strict.
+  # The cache backoff is at most eight seconds across these three attempts.
+  PREWARM_READY=false
+  for PREWARM_ATTEMPT in 1 2 3; do
+    if docker run --rm \
+      --network mormi-services \
+      --env-file "${RUNTIME_ENV_FILE}" \
+      -e MORMI_ENVIRONMENT=production \
+      -e MORMI_STABLE_COPY_MODEL=claude-sonnet-4-6 \
+      -e MORMI_STABLE_COPY_EFFORT=low \
+      -e MORMI_STABLE_COPY_TIMEOUT_SECONDS=20 \
+      -e MORMI_STABLE_COPY_VALIDATOR_VERSION=stable-copy-validator-v2 \
+      -e MORMI_LADDER_ANALYSIS_WORKER_ENABLED=false \
+      "${IMAGE_URI}" \
+      python scripts/prewarm_dialogue_v2_copy.py; then
+      PREWARM_READY=true
+      break
+    fi
+    if [ "${PREWARM_ATTEMPT}" -lt 3 ]; then
+      sleep 12
+    fi
+  done
+  if [ "${PREWARM_READY}" != "true" ]; then
+    echo "Stable-copy prewarm did not produce all 45 validated ready artifacts" >&2
+    exit 1
   fi
-  if [ "${PREWARM_ATTEMPT}" -lt 3 ]; then
-    sleep 12
-  fi
-done
-if [ "${PREWARM_READY}" != "true" ]; then
-  echo "Stable-copy prewarm did not produce all 45 validated ready artifacts" >&2
-  exit 1
-fi
 
-# A warm copy cache does not exercise the live classifier or the
-# child-facing Haiku schema. Verify both provider roles with a
-# synthetic, PII-free contract before starting the candidate API.
-# A single provider-side availability failure must not force another
-# image build, but all bounded attempts must pass the exact schemas.
-MODEL_SMOKE_READY=false
-for MODEL_SMOKE_ATTEMPT in 1 2 3; do
-  if docker run --rm \
-    --network mormi-services \
-    --env-file "${RUNTIME_ENV_FILE}" \
-    -e MORMI_ENVIRONMENT=production \
-    -e MORMI_RUNTIME_CONTRACT_VERSION=verdict-v1 \
-    -e MORMI_DIALOGUE_V2_CANARY_PERCENT=0 \
-    -e MORMI_CLASSIFIER_MODEL=claude-sonnet-4-6 \
-    -e MORMI_CLASSIFIER_EFFORT=low \
-    "${PROMPT_CACHE_ARGS[@]}" \
-    -e MORMI_SPEAKER_MODEL=claude-haiku-4-5-20251001 \
-    -e MORMI_SPEAKER_EFFORT=low \
-    -e MORMI_LADDER_ANALYSIS_WORKER_ENABLED=false \
-    "${IMAGE_URI}" \
-    python scripts/smoke_dialogue_v2_models.py; then
-    MODEL_SMOKE_READY=true
-    break
+  # A warm copy cache does not exercise the live classifier or the
+  # child-facing Haiku schema. Verify both provider roles with a
+  # synthetic, PII-free contract before starting the candidate API.
+  # A single provider-side availability failure must not force another
+  # image build, but all bounded attempts must pass the exact schemas.
+  MODEL_SMOKE_READY=false
+  for MODEL_SMOKE_ATTEMPT in 1 2 3; do
+    if docker run --rm \
+      --network mormi-services \
+      --env-file "${RUNTIME_ENV_FILE}" \
+      -e MORMI_ENVIRONMENT=production \
+      -e MORMI_RUNTIME_CONTRACT_VERSION=verdict-v1 \
+      -e MORMI_DIALOGUE_V2_CANARY_PERCENT=0 \
+      -e MORMI_CLASSIFIER_MODEL=claude-sonnet-4-6 \
+      -e MORMI_CLASSIFIER_EFFORT=low \
+      "${PROMPT_CACHE_ARGS[@]}" \
+      -e MORMI_SPEAKER_MODEL=claude-haiku-4-5-20251001 \
+      -e MORMI_SPEAKER_EFFORT=low \
+      -e MORMI_LADDER_ANALYSIS_WORKER_ENABLED=false \
+      "${IMAGE_URI}" \
+      python scripts/smoke_dialogue_v2_models.py; then
+      MODEL_SMOKE_READY=true
+      break
+    fi
+    if [ "${MODEL_SMOKE_ATTEMPT}" -lt 3 ]; then
+      sleep 5
+    fi
+  done
+  if [ "${MODEL_SMOKE_READY}" != "true" ]; then
+    echo "Sonnet understanding and Haiku speaker smoke failed all attempts" >&2
+    exit 1
   fi
-  if [ "${MODEL_SMOKE_ATTEMPT}" -lt 3 ]; then
-    sleep 5
-  fi
-done
-if [ "${MODEL_SMOKE_READY}" != "true" ]; then
-  echo "Sonnet understanding and Haiku speaker smoke failed all attempts" >&2
-  exit 1
-fi
 
-# Prove that the selected static Sonnet system prefix is accepted and
-# reused by the provider before any candidate receives traffic.
-PROMPT_CACHE_SMOKE_READY=false
-for PROMPT_CACHE_SMOKE_ATTEMPT in 1 2 3; do
-  if docker run --rm \
-    --network mormi-services \
-    --env-file "${RUNTIME_ENV_FILE}" \
-    -e MORMI_ENVIRONMENT=production \
-    -e MORMI_CLASSIFIER_MODEL=claude-sonnet-4-6 \
-    "${PROMPT_CACHE_ARGS[@]}" \
-    "${IMAGE_URI}" \
-    python scripts/smoke_prompt_cache.py; then
-    PROMPT_CACHE_SMOKE_READY=true
-    break
+  # Prove that the selected static Sonnet system prefix is accepted and
+  # reused by the provider before any candidate receives traffic.
+  PROMPT_CACHE_SMOKE_READY=false
+  for PROMPT_CACHE_SMOKE_ATTEMPT in 1 2 3; do
+    if docker run --rm \
+      --network mormi-services \
+      --env-file "${RUNTIME_ENV_FILE}" \
+      -e MORMI_ENVIRONMENT=production \
+      -e MORMI_CLASSIFIER_MODEL=claude-sonnet-4-6 \
+      "${PROMPT_CACHE_ARGS[@]}" \
+      "${IMAGE_URI}" \
+      python scripts/smoke_prompt_cache.py; then
+      PROMPT_CACHE_SMOKE_READY=true
+      break
+    fi
+    if [ "${PROMPT_CACHE_SMOKE_ATTEMPT}" -lt 3 ]; then
+      sleep 5
+    fi
+  done
+  if [ "${PROMPT_CACHE_SMOKE_READY}" != "true" ]; then
+    echo "Anthropic prompt-cache write/read smoke failed all attempts" >&2
+    exit 1
   fi
-  if [ "${PROMPT_CACHE_SMOKE_ATTEMPT}" -lt 3 ]; then
-    sleep 5
-  fi
-done
-if [ "${PROMPT_CACHE_SMOKE_READY}" != "true" ]; then
-  echo "Anthropic prompt-cache write/read smoke failed all attempts" >&2
-  exit 1
+else
+  echo "Pilot without Claude: skip live provider checks and keep new V2 assignments disabled"
 fi
 
 # 실제 API를 내리기 전에 동일한 환경의 후보 컨테이너를 먼저 확인합니다.
 docker rm -f mormi-ai-candidate 2>/dev/null || true
 docker run -d \
   --name mormi-ai-candidate \
+  "${CLAUDE_ARGS[@]}" \
   --network mormi-services \
   --env-file "${RUNTIME_ENV_FILE}" \
   -e MORMI_ENVIRONMENT=production \
@@ -503,9 +532,8 @@ if ! printf '%s' "${candidate_health}" \
   docker rm -f mormi-ai-candidate 2>/dev/null || true
   exit 1
 fi
-if ! printf '%s' "${candidate_health}" \
-  | grep -Eq '"llm_configured"[[:space:]]*:[[:space:]]*true'; then
-  echo "candidate has no configured LLM provider"
+if ! health_matches_claude_configuration "${candidate_health}"; then
+  echo "candidate Claude configuration does not match the deployment mode"
   docker rm -f mormi-ai-candidate 2>/dev/null || true
   exit 1
 fi
@@ -593,6 +621,7 @@ docker rm -f mormi-ai-candidate
 docker rm -f mormi-ai 2>/dev/null || true
 docker run -d \
   --name mormi-ai \
+  "${CLAUDE_ARGS[@]}" \
   --restart unless-stopped \
   --network mormi-services \
   --env-file "${RUNTIME_ENV_FILE}" \
@@ -633,6 +662,7 @@ if [ -z "${api_ready}" ]; then
   if [ -n "${PREVIOUS_IMAGE}" ]; then
     docker run -d \
       --name mormi-ai \
+      "${CLAUDE_ARGS[@]}" \
       --restart unless-stopped \
       --network mormi-services \
       --env-file "${RUNTIME_ENV_FILE}" \
@@ -673,6 +703,10 @@ fi
 echo "health:"
 live_health="$(curl -fsS http://localhost:8000/health)"
 printf '%s\n' "${live_health}"
+if ! health_matches_claude_configuration "${live_health}"; then
+  echo "live API Claude configuration does not match the deployment mode"
+  exit 1
+fi
 if ! printf '%s' "${live_health}" \
   | grep -Eq '"observation_ingest_enabled"[[:space:]]*:[[:space:]]*true' \
   || ! printf '%s' "${live_health}" \
@@ -686,6 +720,7 @@ docker rm -f mormi-ladder-worker 2>/dev/null || true
 
 docker run -d \
   --name mormi-ladder-worker \
+  "${CLAUDE_ARGS[@]}" \
   --restart unless-stopped \
   --network mormi-services \
   --env-file "${RUNTIME_ENV_FILE}" \
