@@ -17,6 +17,9 @@ COPY alembic ./alembic
 COPY docs ./docs
 COPY scripts ./scripts
 
+# Run by the NCP deploy agent on the VM; see deploy/ncp-deploy.sh.
+COPY deploy/ncp-deploy.sh /deploy/ncp-deploy.sh
+
 EXPOSE 8000
 
 CMD ["uvicorn", "mormi_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
