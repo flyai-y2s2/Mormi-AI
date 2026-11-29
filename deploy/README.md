@@ -23,8 +23,11 @@ AI VM은 Private 서브넷에 있어 SSH로 들어가지 않는다. 에이전트
 | `MORMI_DATABASE_URL` | Cloud DB for PostgreSQL의 `mormi_ai` 데이터베이스와 `mormi_ai` 사용자 |
 | `MORMI_OBSERVATION_INGEST_URL` | `https://iamsam.kr/api/be/internal/v1/observations/events` |
 | `MORMI_OBSERVATION_INGEST_KEY` | BE `MORMI_OBSERVATION_INGEST_KEY`와 같은 값 |
+| `MORMI_PILOT_WITHOUT_CLAUDE` | 파일럿의 DB·Ladder 모델·API 연결만 검증할 때 `true` |
 
 예전에는 GitHub Secret과 Vercel 주소로 위 두 값을 배포 때 써 넣었다. 지금은 파일에 직접 두며, 비어 있으면 아무것도 바꾸지 않고 실패한다.
+
+`MORMI_PILOT_WITHOUT_CLAUDE=true`이면 Claude 키를 컨테이너에 넘기지 않고 Claude를 호출하는 사전 검증을 건너뛴다. PostgreSQL 마이그레이션, Ladder 모델 검증, 후보 컨테이너 상태 확인은 실행한다. API 상태는 `llm_configured=false`를 반환하고 새 V2 배정은 0%로 유지된다. Claude를 쓰는 대화 기능을 검증하려면 이 값을 제거하고 사용 가능한 Claude 키로 배포한다.
 
 ## 유지되는 설정
 

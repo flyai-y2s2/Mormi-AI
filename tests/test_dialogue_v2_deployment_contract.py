@@ -66,11 +66,33 @@ def test_v2_canary_requires_candidate_and_rollback_reader_capabilities() -> None
 def test_candidate_requires_a_configured_llm_even_when_copy_cache_is_warm() -> None:
     deploy = _deploy_script()
 
-    llm_check = deploy.index("candidate has no configured LLM provider")
+    llm_check = deploy.index('if ! health_matches_claude_configuration "${candidate_health}"; then')
     live_removal = deploy.index("docker rm -f mormi-ai 2>/dev/null")
 
-    assert '"llm_configured"[[:space:]]*:[[:space:]]*true' in deploy
+    assert "EXPECTED_LLM_CONFIGURED=true" in deploy
+    assert "llm_configured" in deploy
     assert llm_check < live_removal
+
+
+def test_pilot_without_claude_disables_new_v2_assignments_and_provider_calls() -> None:
+    deploy = _deploy_script()
+    provider_gate = deploy.index('if [ "${EXPECTED_LLM_CONFIGURED}" = true ]; then')
+    candidate_start = deploy.index("--name mormi-ai-candidate")
+    provider_checks = deploy[provider_gate:candidate_start]
+
+    assert 'case "$(env_value MORMI_PILOT_WITHOUT_CLAUDE)" in' in deploy
+    assert "CLAUDE_ARGS=(-e MORMI_ANTHROPIC_API_KEY=)" in deploy
+    assert 'if [ "${EXPECTED_LLM_CONFIGURED}" = false ]; then\n' \
+        "  DIALOGUE_V2_CANARY_PERCENT_OVERRIDE=0" in deploy
+    for check in (
+        "scripts/prewarm_dialogue_v2_copy.py",
+        "scripts/smoke_dialogue_v2_models.py",
+        "scripts/smoke_prompt_cache.py",
+    ):
+        assert deploy.count(check) == 1
+        assert check in provider_checks.split("\nelse\n", 1)[0]
+    assert 'health_matches_claude_configuration "${live_health}"' in deploy
+    assert deploy.count('"${CLAUDE_ARGS[@]}"') == 6
 
 
 def test_prompt_cache_is_smoked_gated_and_persisted_before_live_switch() -> None:
