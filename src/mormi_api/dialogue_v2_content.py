@@ -994,9 +994,10 @@ class RequiredHomeTeachingPackV2(ContentPackV2Model):
                     raise ValueError("L2 fallback must ask the child to choose and teach Mormi")
                 if _JOINT_WORDS.search(slot.reviewed_fallback):
                     raise ValueError("L2 is selection, not joint performance")
-            elif slot.purpose in {"l0_intro", "l0_action"}:
-                if not _JOINT_WORDS.search(slot.reviewed_fallback):
-                    raise ValueError("L0 fallback must make joint performance explicit")
+            elif slot.purpose in {"l0_intro", "l0_action"} and not _JOINT_WORDS.search(
+                slot.reviewed_fallback
+            ):
+                raise ValueError("L0 fallback must make joint performance explicit")
 
         help_lines = [
             line
